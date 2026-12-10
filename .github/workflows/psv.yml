@@ -1,0 +1,81 @@
+name: PSV Offline WASM
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '6.0.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Configure PSV without shared memory
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('CMakeLists.txt')
+          s = p.read_text()
+          assert s.count('-fwasm-exceptions -pthread') == 2
+          p.write_text(s.replace('-fwasm-exceptions -pthread', '-fwasm-exceptions'))
+          p = Path('wasm/CMakeLists.txt')
+          s = p.read_text()
+          assert '-sPTHREAD_POOL_SIZE=32' in s
+          s = s.replace('    -sPTHREAD_POOL_SIZE=32\n', '').replace('    -sPTHREAD_POOL_SIZE_STRICT=2\n', '').replace('-sMALLOC=mimalloc', '-sMALLOC=dlmalloc')
+          p.write_text(s)
+          p = Path('wasm/src/packingsolver_wasm.cpp')
+          s = p.read_text()
+          start = s.index('/**\n * Optimization running in a thread of its own.')
+          end = s.index('\nEMSCRIPTEN_BINDINGS(packingsolver)', start)
+          s = s[:start] + '}\n\nEMSCRIPTEN_BINDINGS(packingsolver)\n{\n    emscripten::function("solve", &solve);\n}\n'
+          s = s.replace('parameters.timer.reset_time();', 'parameters.optimization_mode = OptimizationMode::NotAnytimeSequential;\n    parameters.timer.reset_time();')
+          p.write_text(s)
+          PY
+      - name: Build WebAssembly
+        run: |
+          emcmake cmake -S . -B build_wasm -DCMAKE_BUILD_TYPE=Release -DPACKINGSOLVER_BUILD_WASM=ON
+          cmake --build build_wasm --target PackingSolver_wasm --parallel 2
+      - name: Test variable-sized nesting and ordinary memory
+        run: |
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          (async () => {
+            const bytes = fs.readFileSync('build_wasm/wasm/packingsolver.wasm');
+            const wasm = await WebAssembly.compile(bytes);
+            for (const entry of WebAssembly.Module.imports(wasm)) {
+              assert.ok(!/pthread|futex/i.test(entry.name), JSON.stringify(entry));
+            }
+            const memory = new WebAssembly.Memory({initial:256, maximum:65536});
+            assert.ok(!(memory.buffer instanceof SharedArrayBuffer));
+            const module = await require('./build_wasm/wasm/packingsolver.js')({wasmBinary:bytes});
+            if (module.HEAPU8) assert.ok(!(module.HEAPU8.buffer instanceof SharedArrayBuffer));
+            const rect = (width,height) => ({type:'rectangle',width,height});
+            const item = (width,height) => ({shapes:[rect(width,height)],copies:1,allowed_rotations:[{start:0,end:0,mirror:false}]});
+            const instance = {objective:'variable-sized-bin-packing',bin_types:[{...rect(100,100),copies:1,cost:100},{...rect(150,100),copies:1,cost:150}],item_types:[item(80,80),item(140,80)]};
+            const before = Date.now();
+            const result = JSON.parse(module.solve('irregular',JSON.stringify(instance),JSON.stringify({optimization_mode:'not-anytime-sequential',time_limit:30})));
+            console.log(JSON.stringify(result,null,2));
+            assert.equal(result.error,undefined);
+            assert.equal(result.output.Solution.NumberOfItems,2);
+            assert.equal(result.output.Solution.NumberOfBins,2);
+            assert.ok(result.certificate.length>0);
+            fs.writeFileSync('build_wasm/wasm/psv-test.json',JSON.stringify({elapsed_ms:Date.now()-before,instance,result},null,2));
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+      - name: Upload PSV
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSV-OFFLINE
+          path: |
+            build_wasm/wasm/packingsolver.js
+            build_wasm/wasm/packingsolver.wasm
+            build_wasm/wasm/psv-test.json
+          if-no-files-found: error
